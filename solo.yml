@@ -11,12 +11,12 @@ processes:
   deslop-sources:
     command: bash scripts/deslop-sources.sh
     auto_start: false
-  # diji-dev agent container'ının canlı durumu: kaynak/limit, servisler, agent oturumları, portlar, senkron, disk %.
-  # Alttaki buton (tıkla veya t, y ile onay) sunucu diskini temizler: Go/Docker build önbelleği + 7 gündür
-  # yazılmayan DB'ler (yedeksiz). Sunucuda /usr/local/sbin/dw-disk-clean (root; omer sudoers ile çağırır).
-  # ~/.local/bin/dw-status (makineye özel; repo dışı).
-  work-status:
-    command: dw-status
+  # work-hub: diji host'ta sürekli çalışan izleme/kontrol servisinin sağlık kontrolü + giriş linki.
+  # Servis yanıtı, veri tazeliği, sürüm ve systemd durumu kontrol edilir; link panoya alınır ve tarayıcıda açılır.
+  # Panel: container kaynakları, disk, oturumlar (kapatma), heavy kuyruğu, portlar, Claude hesapları (geçiş).
+  # ~/.local/bin/work-hub → ~/Desktop/Git/work-hub/bin/work-hub (makineye özel; repo dışı).
+  work-hub:
+    command: work-hub -o
     auto_start: false
   # Bırakma alanı: bu terminale sürüklenen dosya/klasör container'da aynı yola kopyalanır;
   # çalışırken Solo'ya yapıştırılan görseller de gönderilir; ilerleme çubuğu (pv) gösterir, son gönderilenler
@@ -25,18 +25,6 @@ processes:
   # ~/.local/bin/dw-drop (makineye özel).
   work-drop:
     command: dw-drop
-    auto_start: false
-  # Container'daki tmux oturumları (sekme kapansa da çalışmaya devam ederler): komut, bağlı/arkada, son etkinlik, klasör.
-  # Satıra tıklamak / 1-9 `dw -a <oturum>` komutunu panoya alır; x + y seçili oturumu kapatır.
-  # Listenin altındaki buton (tıkla veya k, y ile onay) arka plandaki tüm oturumları kapatır.
-  # ~/.local/bin/dw-sessions (makineye özel).
-  work-sessions:
-    command: dw-sessions
-    auto_start: false
-  # Claude abonelik hesaplarının canlı paneli: hesap başına 5 saat / 7 gün limitleri, aktif hesap,
-  # giriş geçerlilik süresi, sunucu servisleri ve istemci senkronu. ~/.local/bin/claude-status (makineye özel).
-  claude-status:
-    command: claude-status
     auto_start: false
   # Gerekirse buraya ekle, örnek:
   # test:
