@@ -37,7 +37,8 @@ set -uo pipefail
 # not, since it already picked the file.
 CONFIG_VARS='HEAVY_SLOTS HEAVY_TIMEOUT HEAVY_STATE_DIR HEAVY_LOG
 HEAVY_MAX_SLOTS HEAVY_GROW_WINDOW HEAVY_CPU_CEIL HEAVY_MEM_FLOOR_MB
-HEAVY_MEM_BASE_FLOOR_MB HEAVY_MEM_STARVE HEAVY_GOGC HEAVY_GOMEMLIMIT'
+HEAVY_MEM_BASE_FLOOR_MB HEAVY_MEM_STARVE HEAVY_GOGC HEAVY_GOMEMLIMIT
+HEAVY_LEFTOVER_WAIT'
 CONFIG="${HEAVY_CONFIG:-$HOME/.config/heavy/config.sh}"
 if [ -f "$CONFIG" ]; then
   # Read in a subshell: a config that aborts (unset var under set -u, a stray
@@ -80,6 +81,7 @@ CPU_CEIL="${HEAVY_CPU_CEIL:-90}"     # busy percent that counts as bottlenecked
 MEM_FLOOR="${HEAVY_MEM_FLOOR_MB:-0}" # MB that must stay available to grow; 0 = off
 MEM_BASE_FLOOR="${HEAVY_MEM_BASE_FLOOR_MB:-0}" # MB that must be available to take any lane; 0 = off
 MEM_STARVE="${HEAVY_MEM_STARVE:-300}" # seconds after which an all-idle pool ignores the base floor; 0 = never
+LEFTOVER_WAIT="${HEAVY_LEFTOVER_WAIT:-3600}" # max seconds a slot waits for work its command left running; 0 = off
 
 # A non-numeric or sub-minimum value would leave the round-robin loop with
 # nothing to try, so the command would never run.
@@ -97,6 +99,7 @@ CPU_CEIL=$(num_or "$CPU_CEIL" 90 1)
 MEM_FLOOR=$(num_or "$MEM_FLOOR" 0 0)
 MEM_BASE_FLOOR=$(num_or "$MEM_BASE_FLOOR" 0 0)
 MEM_STARVE=$(num_or "$MEM_STARVE" 300 0)
+LEFTOVER_WAIT=$(num_or "$LEFTOVER_WAIT" 3600 0)
 # A ceiling under the base would shrink the pool instead of extending it.
 [ "$MAX_SLOTS" -lt "$SLOTS" ] && MAX_SLOTS=$SLOTS
 # How wide this run currently believes the pool is; grows, never shrinks.
@@ -151,6 +154,7 @@ ortam:
   HEAVY_MEM_STARVE  hicbir slot dolu degilken bu kadar saniye bekleyen is bellek esigine bakmadan taban slotu alir (varsayilan 300, 0 = kapali)
   HEAVY_GOGC        slottaki komuta GOGC olarak verilir (Go derleyici bellegi; bos = dokunma)
   HEAVY_GOMEMLIMIT  slottaki komuta GOMEMLIMIT olarak verilir (ornek 3GiB; bos = dokunma)
+  HEAVY_LEFTOVER_WAIT komut bittikten sonra arka plana biraktigi isler CPU harcadikca slotun tutulacagi en uzun sure, saniye (varsayilan 3600, 0 = kapali)
   HEAVY_TIMEOUT     bekleme tavani, saniye (varsayilan 1200)
   HEAVY_STATE_DIR   kilit + holder dosyalarinin dizini (varsayilan ~/.cache)
   HEAVY_CONFIG      makine-lokal ayar dosyasi (varsayilan ~/.config/heavy/config.sh)
@@ -361,6 +365,69 @@ cpu_window_verdict() {
     }' "$CPU_FILE" 2>/dev/null || printf thin
 }
 
+# Pids of every process still carrying this slot's tag. The tag is an env var
+# set only on the slotted command, so it marks exactly what that command and its
+# descendants started — including work it pushed into the background with `&`,
+# which outlives the command and would otherwise run with the slot released.
+tagged_pids() {  # $1 = tag value
+  if [ -d /proc/self ]; then
+    grep -lsaF "HEAVY_SLOT_TAG=$1" /proc/[0-9]*/environ 2>/dev/null |
+      sed 's#^/proc/##; s#/environ$##'
+  else
+    # ps -E prints each process's environment after its command line. The full
+    # "HEAVY_SLOT_TAG=<tag>" string is assembled inside awk: in awk's arguments
+    # or environment it would make awk match itself.
+    ps -E -ax -ww -o pid=,command= 2>/dev/null |
+      T=$1 awk 'index($0, "HEAVY_SLOT_TAG=" ENVIRON["T"]) { print $1 }'
+  fi
+}
+
+# "pid cpu_seconds" per pid. ps prints [DD-][HH:]MM:SS[.ss] on both systems.
+cpu_times() {  # $@ = pids
+  ps -o pid=,time= -p "$(printf '%s\n' "$@" | paste -sd, -)" 2>/dev/null | awk '
+    { t = $2; d = 0
+      if (index(t, "-")) { split(t, dd, "-"); d = dd[1]; t = dd[2] }
+      n = split(t, f, ":"); s = 0
+      for (i = 1; i <= n; i++) s = s * 60 + f[i]
+      printf "%s %.2f\n", $1, s + d * 86400 }'
+}
+
+# Keep the slot while the command's leftovers are still working. Leftovers that
+# sit idle (a build daemon kept warm for the next run) must not pin the slot, so
+# the wait ends once they have spent under 5% of a core for three polls in a
+# row — CPU is summed per pid, so processes exiting mid-build do not read as a
+# drop. LEFTOVER_WAIT caps the whole wait.
+wait_leftovers() {  # $1 = tag value, $2 = slot
+  [ "$LEFTOVER_WAIT" -gt 0 ] || return 0
+  deadline=$((SECONDS + LEFTOVER_WAIT))
+  prev= idle=0 told=0
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    pids=$(tagged_pids "$1")
+    [ -n "$pids" ] || return 0
+    # shellcheck disable=SC2086
+    cur=$(cpu_times $pids)
+    [ -n "$cur" ] || return 0         # all of them exited since the scan
+    if [ -n "$prev" ]; then
+      # Processes new since the last poll count with all of their CPU time.
+      busy=$(printf '%s\n--\n%s\n' "$prev" "$cur" | awk -v d="$POLL_INTERVAL" '
+        $1 == "--" { second = 1; next }
+        !second { p[$1] = $2; next }
+        { used += ($1 in p) ? $2 - p[$1] : $2 }
+        END { print (used >= 0.05 * d) ? 1 : 0 }')
+      if [ "$busy" = 1 ]; then idle=0; else idle=$((idle + 1)); fi
+      [ "$idle" -ge 3 ] && return 0
+    fi
+    if [ "$told" -eq 0 ]; then
+      printf '[heavy] komut bitti ama arka planda biraktigi %s surec calisiyor; slot %s onlar bitene kadar tutuluyor\n' \
+        "$(printf '%s\n' "$pids" | wc -l | tr -d ' ')" "$2" >&2
+      printf 'leftover=komut bitti, arka plandaki surecleri bekleniyor\n' >> "$HOLDER_FILE.$2"
+      told=1
+    fi
+    prev=$cur
+    sleep "$POLL_INTERVAL"
+  done
+}
+
 holder_line() {
   sed -n 's/^cmd=//p' "$HOLDER_FILE.$1" 2>/dev/null | head -1
 }
@@ -493,8 +560,13 @@ case "${1:-}" in
     # workspace package's check side by side inside a single slot. pnpm reads
     # pnpm_config_* (not npm_config_*); a value the caller set wins.
     [ -z "${pnpm_config_workspace_concurrency:-}" ] && export pnpm_config_workspace_concurrency=1
-    "$@"
+    # Tag only the command, not the sampler or this shell, so the leftover scan
+    # sees just what the command started. The trailing "x" keeps one tag from
+    # being a prefix of another.
+    tag="s${slot}p$$t$(date +%s)x"
+    HEAVY_SLOT_TAG=$tag "$@"
     rc=$?
+    wait_leftovers "$tag" "$slot"
     [ $rc -eq $RC_LOCK_BUSY ] && rc=$RC_CMD_75
     exit $rc
     ;;
