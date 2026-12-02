@@ -73,20 +73,17 @@ Mac (tarayıcılı, tek sefer):
 ```bash
 brew install googleworkspace-cli
 CLOUDSDK_CORE_ACCOUNT=omer@diji.tech gws auth setup   # GCP projesi + OAuth client; consent tipi Internal
-gws auth login -s gmail                               # omer@diji.tech ile giriş
-gws auth status
 ```
 
-Remote (`work` container, tarayıcısız):
+Giriş ve remote aktarımı `${CLAUDE_PLUGIN_ROOT}/scripts/gws-login.sh` ile yapılır (Mac'te; tarayıcı açabileceği için kullanıcıya çalıştırt; Solo'da `gws-login`):
 
-```bash
-# container'da kurulum
-npm i -g --prefix "$HOME/.local" @googleworkspace/cli
-# Mac'ten kimlik aktarımı (dosya repoya/vault'a yazılmaz)
-gws auth export --unmasked | ssh diji-dev "podman exec -i work sh -c 'umask 077; mkdir -p \"\$HOME/.config/gws\"; cat > \"\$HOME/.config/gws/credentials.json\"'"
-echo 'gws gmail +triage --max 1' | ssh diji-dev podman exec -i work bash -l
-```
+| Komut | İş |
+|---|---|
+| `gws-login.sh` | Mac token'ı geçerli ve `cloud-platform`'suzsa yalnız aktarır; değilse tarayıcıyla login (yalnız `gmail.readonly` + `gmail.compose`). Remote `work` container'a kurulum (yoksa) + aktarım + iki tarafta doğrulama |
+| `gws-login.sh --login` | Girişi zorla tekrarlar, sonra aktarır |
+| `gws-login.sh --check` | Mac ve remote token durumu |
 
-- ssh komutunda `$HOME` yalnız kaçışlı (`\$HOME`) yazılır; tek tırnaklı hali host'ta açılır, dosya container'a değil host'a gider.
-- Remote'ta `invalid_grant` / token hatası: Mac'te `gws auth login -s gmail`, ardından aktarımı tekrarla.
+- `invalid_rapt`: token `cloud-platform` içeriyor; `gws-login.sh` ile yalnız Gmail izinleriyle tekrar giriş.
+- `invalid_grant`: token iptal edilmiş (şifre değişikliği, erişim iptali, 6 ay kullanılmama); `gws-login.sh`.
+- Remote'ta elle aktarımda `$HOME` kaçışlı (`\$HOME`) yazılır; tek tırnaklı hali ssh host'unda açılır.
 - Kimlik dosyasını repoya, Obsidian'a, log'a veya mesaja yazma; içeriğini ekrana basma.

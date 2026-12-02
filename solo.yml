@@ -26,6 +26,11 @@ processes:
   work-drop:
     command: dw-drop
     auto_start: false
+  # Gmail (gws) girişi: Mac token'ı geçerli ve cloud-platform'suzsa yalnız remote'a aktarır;
+  # değilse tarayıcıyla gmail.readonly + gmail.compose login yaptırır. İki tarafı doğrular.
+  gws-login:
+    command: bash scripts/gws-login.sh
+    auto_start: false
   # Gerekirse buraya ekle, örnek:
   # test:
   #   command: bash scripts/load-rules.sh
