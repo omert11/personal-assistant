@@ -11,16 +11,31 @@
 
 set -e
 
-RULES_SRC="${CLAUDE_PLUGIN_ROOT}/rules"
-SKILLS_SRC="${CLAUDE_PLUGIN_ROOT}/local-skills"
+# Plugin root: the hook sets CLAUDE_PLUGIN_ROOT (the installed plugin cache);
+# a manual run falls back to the checkout this script lives in.
+ROOT="${CLAUDE_PLUGIN_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
+
+# local-skills is gitignored, so the plugin cache only holds a snapshot taken
+# at install time. Read it from the live marketplace directory (the repo
+# checkout) when there is one; otherwise use the plugin root.
+live_root() {
+  local m="$HOME/.claude/plugins/known_marketplaces.json"
+  [ -f "$m" ] && command -v jq >/dev/null 2>&1 || return 0
+  jq -r '."personal-assistant" | select(.source.source == "directory") | .installLocation // empty' "$m" 2>/dev/null
+}
+LIVE=$(live_root || true)
+SKILLS_ROOT="$ROOT"
+[ -n "$LIVE" ] && [ -d "$LIVE/local-skills" ] && SKILLS_ROOT="$LIVE"
+
+RULES_SRC="$ROOT/rules"
+SKILLS_SRC="$SKILLS_ROOT/local-skills"
 RULES_DST="$HOME/.claude/rules"
 SKILLS_DST="$HOME/.claude/skills"
 
-# Guard: without CLAUDE_PLUGIN_ROOT the sources resolve to "/rules" and
-# "/local-skills", which do not exist. Pruning would then see an empty source
-# set and delete every plugin-managed entry. Bail out before touching anything.
+# Guard: with a wrong root both sources are missing. Pruning would then see an
+# empty source set and delete every plugin-managed entry. Bail out first.
 if [ ! -d "$RULES_SRC" ] && [ ! -d "$SKILLS_SRC" ]; then
-  echo "load-rules: no source found (CLAUDE_PLUGIN_ROOT unset or wrong); nothing loaded." >&2
+  echo "load-rules: no source found under $ROOT; nothing loaded." >&2
   exit 0
 fi
 
