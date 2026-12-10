@@ -59,12 +59,17 @@ Her mail önce taslak olarak oluşturulur, kullanıcı onaylayınca taslak gönd
    ```
    `DRAFT_ID`: `--draft` çıktısındaki üst düzey `id` (`r-…`); mesaj id'si değil.
 
-- Düzeltme için yeni taslak aç; eski taslak Taslaklar'da kalır, kullanıcıya "eski taslağı silebilirsiniz" de.
+- Taslak düzenleme: yeni taslağı aynı komutla (`--draft`) oluştur, 4. adımla doğrula, eskisini sil:
+  ```bash
+  gws gmail users drafts delete --params '{"userId":"me","id":"<ESKI_DRAFT_ID>"}'
+  ```
+- Taslak silme yalnız bu oturumda oluşturulan veya kullanıcının açıkça silinmesini istediği taslaklar için; diğer taslakları listele, kullanıcıya sor.
+- Taslakları listeleme/okuma: `gws gmail users drafts list --params '{"userId":"me"}'`, `gws gmail users drafts get --params '{"userId":"me","id":"<DRAFT_ID>"}'`.
 - `+reply` çıktısındaki "Fetching N original attachment(s)": alıntılanan mesajın satır içi görselleri; ek listesinde görünmez, işlem gerekmez.
 - `gws auth login` "profile scope" uyarısını yok say; gönderen adı `--from` ile gelir.
 - HTML gövde yalnız fragment etiketleri (`<p>`, `<b>`, `<a>`, `<br>`, `<ul>`, `<table>`) içerir.
 - Müşteri/acenta metni gerekiyorsa içeriği `user-message` skill'i ile üret, bu skill ile gönder/taslak bırak.
-- Silme, kalıcı çöpe atma, filtre/yönlendirme kuralı değiştirme yapma.
+- Taslak dışında mail silme, çöpe atma, filtre/yönlendirme kuralı değiştirme yapma.
 
 ## Kurulum
 

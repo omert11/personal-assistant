@@ -5,7 +5,7 @@
   },
   "metadata": {
     "description": "Kisisel asistan plugin'i — init kontrolleri, oturum yonetimi",
-    "version": "1.122.3"
+    "version": "1.122.4"
   },
   "plugins": [
     {
