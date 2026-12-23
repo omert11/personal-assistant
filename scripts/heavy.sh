@@ -325,10 +325,19 @@ cpu_sample_append() {
   [ -f "$CPU_FILE" ] || (umask 077; : >> "$CPU_FILE") 2>/dev/null
   printf '%s %s\n' "$(date +%s)" "$busy" >> "$CPU_FILE" 2>/dev/null
   # Bounded by rewrite rather than by rotation: the file is tiny and only the
-  # recent tail is ever read.
+  # recent tail is ever read. Trim by age, never by line count: every waiter
+  # samples too, so with a long queue a fixed number of lines covers less than
+  # the window and the verdict stays `thin` exactly when a lane is needed most.
+  # One line per second is enough, and keeping the highest preserves `busy`.
+  # The file is shared, so a run with a short window still keeps 300 s for the
+  # others; awk does the arithmetic because the shell reads 08 as octal.
   if [ "$(wc -l < "$CPU_FILE" 2>/dev/null || echo 0)" -gt 400 ]; then
     tmp="$CPU_FILE.$$.tmp"
-    if tail -n 200 "$CPU_FILE" > "$tmp" 2>/dev/null; then
+    if awk -v now="$(date +%s)" -v win="$GROW_WINDOW" '
+        BEGIN { keep = win * 2; if (keep < 300) keep = 300; min = now - keep }
+        ($1 + 0) >= min && (!($1 in top) || ($2 + 0) > top[$1]) { top[$1] = $2 + 0 }
+        END { for (t in top) print t, top[t] }' "$CPU_FILE" 2>/dev/null |
+        sort -n > "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
       chmod 600 "$tmp" 2>/dev/null
       mv "$tmp" "$CPU_FILE" 2>/dev/null || rm -f "$tmp"
     else
