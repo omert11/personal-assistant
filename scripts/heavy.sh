@@ -6,7 +6,7 @@
 #   heavy --status         which slots are busy and with what
 #
 # The pool has a fixed base width and a soft ceiling. When every lane is taken
-# but the CPU has stayed under HEAVY_CPU_CEIL for a whole HEAVY_GROW_WINDOW, a
+# but the CPU has averaged under HEAVY_CPU_CEIL over a whole HEAVY_GROW_WINDOW, a
 # busy pool is not a busy machine, so one extra lane opens — one per clean
 # window, up to HEAVY_MAX_SLOTS, past which the queue is hard.
 #
@@ -148,7 +148,7 @@ ortam:
   HEAVY_SLOTS       taban slot sayisi (varsayilan 2)
   HEAVY_MAX_SLOTS   ek slotlarla cikilabilecek tavan (varsayilan 4)
   HEAVY_GROW_WINDOW ek slot icin gereken bos-CPU suresi, saniye (varsayilan 30)
-  HEAVY_CPU_CEIL    bu yuzdenin ustundeki CPU darbogaz sayilir (varsayilan 90)
+  HEAVY_CPU_CEIL    penceredeki CPU ortalamasi bu yuzdenin ustundeyse darbogaz sayilir (varsayilan 90)
   HEAVY_MEM_FLOOR_MB ek slot icin bos kalmasi gereken bellek, MB (varsayilan 0 = kapali)
   HEAVY_MEM_BASE_FLOOR_MB herhangi bir slot (taban dahil) icin gereken bos bellek, MB (varsayilan 0 = kapali)
   HEAVY_MEM_STARVE  hicbir slot dolu degilken bu kadar saniye bekleyen is bellek esigine bakmadan taban slotu alir (varsayilan 300, 0 = kapali)
@@ -347,8 +347,14 @@ cpu_sample_append() {
 }
 
 # What the shared history says about the last $1 seconds:
-#   clean  window fully covered, fresh, no gaps, every sample under the ceiling
-#   busy   at least one sample at or over the ceiling
+#   clean  window fully covered, fresh, no gaps, average under the ceiling
+#   busy   average at or over the ceiling, over the window or its last seconds
+# The average, not the peak: a short job spikes every core for a second or two,
+# and with a busy queue one such spike per window would shut the side lanes on a
+# machine that is idle the rest of the time. Averaged per second (highest sample
+# of each), so the number of concurrent samplers does not weight the result.
+# The last seconds are judged on their own too: builds that have just saturated
+# the CPU would otherwise hide behind the idle part of the window.
 #   thin   not enough history to judge — absent, stale, short or holed
 # `thin` is deliberately not `clean`: missing evidence is not evidence of an
 # idle machine, so a run that finds it falls back to filling the window itself.
@@ -359,14 +365,17 @@ cpu_window_verdict() {
     ($1 + 0) >= now - win {
       t = $1 + 0
       n++
-      if (($2 + 0) >= ceil) busy = 1
+      if (!(t in top)) { secs++; top[t] = 0 }
+      if (($2 + 0) > top[t]) { sum += $2 - top[t]; top[t] = $2 + 0 }
       if (t > newest) newest = t
       if (!oldest || t < oldest) oldest = t
       if (prev && t - prev > gap) holes = 1
       prev = t
     }
     END {
-      if (busy)                       { print "busy"; exit }
+      if (secs && sum / secs >= ceil) { print "busy"; exit }
+      for (s in top) if (s + 0 >= now - gap) { rn++; rsum += top[s] }
+      if (rn && rsum / rn >= ceil)    { print "busy"; exit }
       if (!n || now - newest > gap)   { print "thin"; exit }
       if (oldest > now - win + gap)   { print "thin"; exit }
       if (holes)                      { print "thin"; exit }
@@ -679,7 +688,7 @@ while :; do
        now=$(date +%s); [ $((now - last)) -ge "$2" ] || exit 1
        echo "$now" > "$1"' _ "$GROW_FILE" "$GROW_WINDOW" 2>/dev/null; then
     SLOT_LIMIT=$next_free
-    printf '[heavy] CPU son %ss boyunca %%%s altinda, ek slot: %s/%s\n' \
+    printf '[heavy] CPU ortalamasi son %ss boyunca %%%s altinda, ek slot: %s/%s\n' \
       "$GROW_WINDOW" "$CPU_CEIL" "$SLOT_LIMIT" "$MAX_SLOTS" >&2
     continue                          # retry the wider pool at once, no sleep
   fi
