@@ -30,6 +30,10 @@
 # grant waits a full window for the previous one to show its real footprint.
 # The base floor yields once every lane has sat idle for HEAVY_MEM_STARVE: memory
 # held by idle sessions and caches must not shut the queue for good.
+#
+# Lanes are shared fairly between sessions: one that already holds
+# HEAVY_OWNER_MAX lanes takes no further one while another session is waiting.
+# With nobody else in line it may use the whole pool.
 set -uo pipefail
 
 # Machine-local defaults (a 16 GB laptop may want a single slot where the shipped
@@ -38,7 +42,7 @@ set -uo pipefail
 CONFIG_VARS='HEAVY_SLOTS HEAVY_TIMEOUT HEAVY_STATE_DIR HEAVY_LOG
 HEAVY_MAX_SLOTS HEAVY_GROW_WINDOW HEAVY_CPU_CEIL HEAVY_MEM_FLOOR_MB
 HEAVY_MEM_BASE_FLOOR_MB HEAVY_MEM_STARVE HEAVY_GOGC HEAVY_GOMEMLIMIT
-HEAVY_LEFTOVER_WAIT'
+HEAVY_LEFTOVER_WAIT HEAVY_OWNER_MAX'
 CONFIG="${HEAVY_CONFIG:-$HOME/.config/heavy/config.sh}"
 if [ -f "$CONFIG" ]; then
   # Read in a subshell: a config that aborts (unset var under set -u, a stray
@@ -83,6 +87,12 @@ MEM_BASE_FLOOR="${HEAVY_MEM_BASE_FLOOR_MB:-0}" # MB that must be available to ta
 MEM_STARVE="${HEAVY_MEM_STARVE:-300}" # seconds after which an all-idle pool ignores the base floor; 0 = never
 LEFTOVER_WAIT="${HEAVY_LEFTOVER_WAIT:-3600}" # max seconds a slot waits for work its command left running; 0 = off
 
+OWNER_MAX="${HEAVY_OWNER_MAX:-2}"    # lanes one session may hold while others wait; 0 = off
+# Who is asking. $TMUX names the tmux session, so an agent and the teammates in
+# its other panes count as one; without tmux the Claude session id does. Empty
+# (a plain terminal) is never capped.
+OWNER="${TMUX:-${CLAUDE_CODE_SESSION_ID:-}}"
+
 # A non-numeric or sub-minimum value would leave the round-robin loop with
 # nothing to try, so the command would never run.
 num_or() {  # $1 = value, $2 = fallback, $3 = minimum
@@ -100,6 +110,7 @@ MEM_FLOOR=$(num_or "$MEM_FLOOR" 0 0)
 MEM_BASE_FLOOR=$(num_or "$MEM_BASE_FLOOR" 0 0)
 MEM_STARVE=$(num_or "$MEM_STARVE" 300 0)
 LEFTOVER_WAIT=$(num_or "$LEFTOVER_WAIT" 3600 0)
+OWNER_MAX=$(num_or "$OWNER_MAX" 2 0)
 # A ceiling under the base would shrink the pool instead of extending it.
 [ "$MAX_SLOTS" -lt "$SLOTS" ] && MAX_SLOTS=$SLOTS
 # How wide this run currently believes the pool is; grows, never shrinks.
@@ -155,6 +166,7 @@ ortam:
   HEAVY_GOGC        slottaki komuta GOGC olarak verilir (Go derleyici bellegi; bos = dokunma)
   HEAVY_GOMEMLIMIT  slottaki komuta GOMEMLIMIT olarak verilir (ornek 3GiB; bos = dokunma)
   HEAVY_LEFTOVER_WAIT komut bittikten sonra arka plana biraktigi isler CPU harcadikca slotun tutulacagi en uzun sure, saniye (varsayilan 3600, 0 = kapali)
+  HEAVY_OWNER_MAX   baska oturum beklerken bir oturumun tutabilecegi slot (varsayilan 2, 0 = kapali)
   HEAVY_TIMEOUT     bekleme tavani, saniye (varsayilan 1200)
   HEAVY_STATE_DIR   kilit + holder dosyalarinin dizini (varsayilan ~/.cache)
   HEAVY_CONFIG      makine-lokal ayar dosyasi (varsayilan ~/.config/heavy/config.sh)
@@ -233,6 +245,50 @@ pool_idle() {
   for i in $(seq 1 "$MAX_SLOTS"); do
     slot_is_free "$i" || return 1
   done
+}
+
+# Read pid= and owner= of a holder/waiter file into f_pid and f_owner. Both come
+# before cmd=, whose value may span lines, so reading stops there. Builtins only:
+# every waiter does this on every poll.
+read_entry() {
+  f_pid='' f_owner=''
+  while IFS= read -r line; do
+    case $line in
+      pid=*) f_pid=${line#pid=} ;;
+      owner=*) f_owner=${line#owner=} ;;
+      cmd=*) break ;;
+    esac
+  done 2>/dev/null < "$1"
+}
+
+# Count the lanes owner $1 holds into owned. A killed run leaves its file behind,
+# so only live pids count.
+count_owned() {
+  owned=0
+  for f in "$HOLDER_FILE".*; do
+    [ -f "$f" ] || continue
+    read_entry "$f"
+    [ "$f_owner" = "$1" ] && [ -n "$f_pid" ] && kill -0 "$f_pid" 2>/dev/null &&
+      owned=$((owned + 1))
+  done
+}
+
+# Should this run leave a free lane to somebody else? Only when its session is at
+# the cap and another session that is not has a live run in line; two sessions
+# both at the cap never hold each other up.
+must_yield() {
+  [ "$OWNER_MAX" -gt 0 ] && [ -n "$OWNER" ] || return 1
+  count_owned "$OWNER"
+  [ "$owned" -ge "$OWNER_MAX" ] || return 1
+  for w in "$WAIT_FILE".*; do
+    [ -f "$w" ] || continue
+    read_entry "$w"
+    [ -n "$f_owner" ] && [ "$f_owner" != "$OWNER" ] || continue
+    [ -n "$f_pid" ] && kill -0 "$f_pid" 2>/dev/null || continue
+    count_owned "$f_owner"
+    [ "$owned" -lt "$OWNER_MAX" ] && return 0
+  done
+  return 1
 }
 
 # Busy CPU percent averaged over $1 seconds, empty when it cannot be read.
@@ -460,7 +516,7 @@ case "${1:-}" in
         printf 'slot %s/%s (%s): bos\n' "$i" "$MAX_SLOTS" "$kind"
       else
         printf 'slot %s/%s (%s): dolu\n' "$i" "$MAX_SLOTS" "$kind"
-        [ -f "$HOLDER_FILE.$i" ] && sed 's/^/  /' "$HOLDER_FILE.$i"
+        [ -f "$HOLDER_FILE.$i" ] && grep -v '^owner=' "$HOLDER_FILE.$i" | sed 's/^/  /'
       fi
     done
     now=$(date +%s)
@@ -479,7 +535,7 @@ case "${1:-}" in
       since=$(sed -n 's/^since=//p' "$f")
       printf 'sirada %s: %ss bekliyor (%s)\n' \
         "$queued" "$((now - ${since:-now}))" "$(sed -n 's/^mode=//p' "$f")"
-      grep -v '^since=' "$f" | grep -v '^mode=' | sed 's/^/  /'
+      grep -v -e '^since=' -e '^mode=' -e '^owner=' "$f" | sed 's/^/  /'
     done
     [ "$queued" -eq 0 ] && printf 'sirada: bos\n'
     avail=$(mem_available_mb)
@@ -552,8 +608,8 @@ case "${1:-}" in
     # The slot is ours now, so drop the parent's queue entry — otherwise the
     # same run would be listed as both running and waiting.
     [ -n "${HEAVY_WAITER:-}" ] && rm -f "$HEAVY_WAITER"
-    printf 'pid=%s\nstarted=%s\ncwd=%s\ncmd=%s\n' \
-      "$$" "$(date '+%Y-%m-%d %H:%M:%S')" "$PWD" "$*" | redact > "$HOLDER_FILE.$slot"
+    printf 'pid=%s\nowner=%s\nstarted=%s\ncwd=%s\ncmd=%s\n' \
+      "$$" "$OWNER" "$(date '+%Y-%m-%d %H:%M:%S')" "$PWD" "$*" | redact > "$HOLDER_FILE.$slot"
     # Keep the shared window fed for as long as this lane is held. A full pool
     # always implies at least one holder, so the history exists exactly when
     # somebody needs to judge it. Duplicate samplers are harmless.
@@ -627,7 +683,10 @@ while :; do
         "$MEM_STARVE" >&2
     starve_announced=1
   fi
-  [ "$mem_low" = 1 ] || for i in $(seq 1 "$SLOT_LIMIT"); do
+  # At its share while others wait: neither take a lane nor grow one this round.
+  yielding=0
+  must_yield && yielding=1
+  [ "$mem_low" = 1 ] || [ "$yielding" = 1 ] || for i in $(seq 1 "$SLOT_LIMIT"); do
     queued=$SECONDS
     HEAVY_WAITER="$WAIT_FILE.$$" try_lock "$LOCK_FILE.$i" "$0" __exec "$i" "$@"
     rc=$?
@@ -675,7 +734,7 @@ while :; do
   # lane another run grew into is already taken, and spending a window on it
   # would stall this run for nothing.
   next_free=
-  if [ "$mem_low" = 0 ] && [ "$SLOT_LIMIT" -lt "$MAX_SLOTS" ]; then
+  if [ "$mem_low" = 0 ] && [ "$yielding" = 0 ] && [ "$SLOT_LIMIT" -lt "$MAX_SLOTS" ]; then
     for i in $(seq $((SLOT_LIMIT + 1)) "$MAX_SLOTS"); do
       if slot_is_free "$i"; then next_free=$i; break; fi
     done
@@ -701,8 +760,8 @@ while :; do
 
   if [ "$announced" -eq 0 ]; then
     # Register in the queue so `heavy --status` can show who is waiting on what.
-    printf 'pid=%s\nsince=%s\nmode=%s\ncwd=%s\ncmd=%s\n' \
-      "$$" "$(date +%s)" \
+    printf 'pid=%s\nowner=%s\nsince=%s\nmode=%s\ncwd=%s\ncmd=%s\n' \
+      "$$" "$OWNER" "$(date +%s)" \
       "$([ "${QUEUE_FALLBACK:-0}" -eq 1 ] && echo queue || echo slot)" \
       "$PWD" "$*" | redact > "$WAIT_FILE.$$"
     # EXIT does the cleanup; INT/TERM must also *stop* the wait loop. A handler
@@ -711,7 +770,10 @@ while :; do
     trap 'rm -f "$WAIT_FILE.$$"' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    if [ "$mem_low" = 0 ]; then
+    if [ "$yielding" = 1 ]; then
+      printf '[heavy] bu oturum zaten %s slot tutuyor ve baska oturumlar sirada, oncelik onlarda\n' \
+        "$OWNER_MAX" >&2
+    elif [ "$mem_low" = 0 ]; then
       printf '[heavy] %s slotun hepsi dolu:\n' "$SLOT_LIMIT" >&2
       for i in $(seq 1 "$SLOT_LIMIT"); do
         printf '[heavy]   slot %s: %s\n' "$i" "$(holder_line "$i")" >&2
